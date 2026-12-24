@@ -1,33 +1,38 @@
 #!/usr/bin/env python3
-# Версия: v1.6
+# Версия: v1.7
 """
 Загружает одно видео из локальной папки в Яндекс.Дзен (студия канала).
 
 Логика одного запуска:
-  1. Берёт самый старый файл по mtime из source_dir.
-  2. Определяет тип через ffprobe: Видео (горизонтальное) или Ролик.
-  3. Открывает студию канала в headless-браузере с постоянным профилем.
-  4. Проверяет авторизацию. Если не авторизован (Дзен редиректит на
+  1. Если в failed_dir есть файлы — сначала пытается опубликовать их
+     черновики из «Черновиков» (вкладка «Черновики» студии). Для каждого
+     файла: поиск карточки по названию (видео) или описанию (ролик),
+     открытие редактора, выбор свободного слота, публикация, проверка
+     появления в «Ожидают публикации», перенос файла в archive_dir.
+  2. Затем — обычная загрузка: самый старый файл из source_dir.
+  3. Определяет тип через ffprobe: Видео (горизонтальное) или Ролик.
+  4. Открывает студию канала в headless-браузере с постоянным профилем.
+  5. Проверяет авторизацию. Если не авторизован (Дзен редиректит на
      публичную страницу канала) — завершается с кодом 4, файл остаётся
      на месте.
-  5. Собирает занятые слоты из вкладки «Ожидают публикации» с фильтром
+  6. Собирает занятые слоты из вкладки «Ожидают публикации» с фильтром
      по типу контента (Видео → gif, Ролики → short_video).
-  6. Находит ближайший свободный слот (минимум 1 час от текущего момента).
-  7. Открывает меню «+» → «Загрузить видео», передаёт файл.
-  8. Дожидается формы редактора. Для горизонтального видео устанавливает
+  7. Находит ближайший свободный слот (минимум 1 час от текущего момента).
+  8. Открывает меню «+» → «Загрузить видео», передаёт файл.
+  9. Дожидается формы редактора. Для горизонтального видео устанавливает
      название (до 140 символов); для ролика поля «Название» нет.
-  9. Устанавливает описание в Quill contenteditable: из .txt (если есть)
+ 10. Устанавливает описание в Quill contenteditable: из .txt (если есть)
      с автошаблоном Дзена. Лимит 5000 для видео, 200 для ролика.
- 10. Открывает пикер даты/времени, выбирает целевой слот, сохраняет.
- 11. В процессе проверяет появление капчи «Подтвердите, что вы не робот»
+ 11. Открывает пикер даты/времени, выбирает целевой слот, сохраняет.
+ 12. В процессе проверяет появление капчи «Подтвердите, что вы не робот»
      и нажимает чекбокс «Я не робот».
- 12. Дожидается окончания загрузки файла (статус «Загрузили ...»), но НЕ
-     окончания обработки. Кнопка «Опубликовать после обработки» / «Опубликовать
-     позже» — уже готова к нажатию; обработка продолжится после отправки.
- 13. Нажимает кнопку отправки. Если после нажатия всплывает капча —
+ 13. Дожидается окончания загрузки файла (статус «Загрузили ...»), но НЕ
+     окончания обработки. Кнопка «Опубликовать после обработки» /
+     «Опубликовать позже» — уже готова к нажатию.
+ 14. Нажимает кнопку отправки. Если после нажатия всплывает капча —
      обрабатывает её и ждёт закрытия формы.
- 14. Поллингом проверяет, что карточка появилась в «Ожидают публикации».
- 15. При успехе переносит файл в archive_dir (вместе с .txt), иначе —
+ 15. Поллингом проверяет, что карточка появилась в «Ожидают публикации».
+ 16. При успехе переносит файл в archive_dir (вместе с .txt), иначе —
      в failed_dir.
 
 Коды выхода:
@@ -96,6 +101,7 @@ USER_AGENT = (
 DZEN_MAIN_URL = "https://dzen.ru/"
 DZEN_STUDIO_TEMPLATE = "https://dzen.ru/profile/editor/{slug}/"
 DZEN_PENDING_TEMPLATE = "https://dzen.ru/profile/editor/{slug}/publications?state=pending"
+DZEN_DRAFTS_TEMPLATE = "https://dzen.ru/profile/editor/{slug}/publications?state=draft"
 
 EXIT_SUCCESS = 0
 EXIT_ERROR = 1
@@ -125,10 +131,13 @@ _CAPTCHA_BLOCKED = False
 SEL_AVATAR = (By.CSS_SELECTOR, "button[data-testid='profile-avatar']")
 
 SEL_TAB_PENDING = (By.CSS_SELECTOR, "li[role='tab'][aria-label='Ожидают публикации']")
+SEL_TAB_DRAFTS = (By.CSS_SELECTOR, "li[role='tab'][aria-label='Черновики']")
 SEL_RADIO_VIDEO = (By.CSS_SELECTOR, "input[type='radio'][value='gif']")
 SEL_RADIO_SHORTS = (By.CSS_SELECTOR, "input[type='radio'][value='short_video']")
 SEL_PUB_ROW = (By.CSS_SELECTOR, "tr[class*='publicationRow']")
 SEL_PUB_TITLE = (By.CSS_SELECTOR, "h2[class*='publication-preview__title']")
+SEL_PUB_PREVIEW_LINK = (By.CSS_SELECTOR, "a[class*='publication-preview__publicationPreview']")
+SEL_PUB_MENU_BTN = (By.CSS_SELECTOR, "button[aria-label='Меню публикации']")
 SEL_PUB_TIME_CELL = (By.CSS_SELECTOR, "td[style*='width: 84px']")
 SEL_LOAD_MORE_SPINNER = (By.CSS_SELECTOR, "div[class*='publications-list__loadingMoreSpinner']")
 
@@ -611,7 +620,7 @@ def ensure_no_captcha(driver: webdriver.Chrome, debug: bool, context: str = "") 
 
 
 # ---------------------------------------------------------------------------
-# Канал и страница «Ожидают публикации»
+# Канал и страницы студии
 # ---------------------------------------------------------------------------
 
 def open_studio(driver: webdriver.Chrome, slug: str) -> str:
@@ -666,6 +675,18 @@ def open_pending_tab(driver: webdriver.Chrome, slug: str) -> None:
     except TimeoutException:
         logging.warning("Таймаут загрузки вкладки «Ожидают публикации»")
     time.sleep(3)
+
+
+def open_drafts_tab(driver: webdriver.Chrome, slug: str) -> None:
+    """Открывает вкладку «Черновики» прямой ссылкой."""
+    url = DZEN_DRAFTS_TEMPLATE.format(slug=slug)
+    logging.info("Открываю вкладку «Черновики»: %s", url)
+    try:
+        driver.get(url)
+    except TimeoutException:
+        logging.warning("Таймаут загрузки вкладки «Черновики»")
+    time.sleep(3)
+    logging.info("Текущий URL: %s", driver.current_url)
 
 
 def apply_type_filter(driver: webdriver.Chrome, kind: str) -> None:
@@ -863,8 +884,24 @@ def find_free_slot(occupied: set, publish_hours: list[int], now_msk: datetime) -
     raise RuntimeError("Не удалось найти свободный слот за 2 года")
 
 
+def choose_slot(
+    driver: webdriver.Chrome,
+    slug: str,
+    kind: str,
+    schedule_screens: int,
+    publish_hours: list[int],
+) -> datetime:
+    """Открывает «Ожидают публикации», собирает занятые слоты и возвращает дату/время."""
+    open_pending_tab(driver, slug)
+    apply_type_filter(driver, kind)
+    occupied = read_occupied_slots(driver, screens=schedule_screens)
+    now_msk = datetime.now(MOSCOW_TZ)
+    free_day, free_hour = find_free_slot(occupied, publish_hours, now_msk)
+    return datetime(free_day.year, free_day.month, free_day.day, free_hour, 0, tzinfo=MOSCOW_TZ)
+
+
 # ---------------------------------------------------------------------------
-# Загрузка файла и форма редактора
+# Форма редактора: загрузка нового файла
 # ---------------------------------------------------------------------------
 
 def click_add_and_upload_video(driver: webdriver.Chrome) -> None:
@@ -1007,11 +1044,11 @@ def apply_description(driver: webdriver.Chrome, our_desc: str, limit: int) -> No
 
 
 # ---------------------------------------------------------------------------
-# Планирование: пикер даты/времени
+# Пикер даты/времени
 # ---------------------------------------------------------------------------
 
 def open_date_picker(driver: webdriver.Chrome) -> bool:
-    """Кликает по полю даты и ждёт открытия пикера."""
+    """Кликает по полю даты и ждёт открытия пикера (календарь + заголовок месяца)."""
     try:
         date_input = wait_any(driver, SEL_DATE_INPUT, timeout=15)
     except TimeoutException:
@@ -1021,28 +1058,52 @@ def open_date_picker(driver: webdriver.Chrome) -> bool:
     logging.info("Клик по полю даты — открываю пикер")
     try:
         wait_any(driver, SEL_PICKER_CALENDAR, timeout=15)
-        logging.info("Пикер открыт")
-        return True
     except TimeoutException:
-        logging.error("Пикер не открылся")
+        logging.error("Пикер не открылся (календарь не появился)")
         return False
+    # Дождёмся, пока отрисуется заголовок месяца
+    try:
+        WebDriverWait(driver, 15).until(
+            lambda d: (d.find_element(*SEL_PICKER_MONTH).text or "").strip() != ""
+        )
+    except (TimeoutException, WebDriverException):
+        logging.warning("Заголовок месяца не отрисовался за 15 с — продолжаю попытку выбора")
+    logging.info("Пикер открыт")
+    return True
 
 
 def pick_month(driver: webdriver.Chrome, target_dt: datetime) -> bool:
     """Переключает календарь на нужный месяц (кликает «Следующий месяц»)."""
     target_title = f"{MONTHS_FULL[target_dt.month]} {target_dt.year}"
+
+    # Дождаться появления заголовка месяца (до 15 с)
+    deadline_title = time.time() + 15
+    while time.time() < deadline_title:
+        try:
+            month_el = driver.find_element(*SEL_PICKER_MONTH)
+            if (month_el.text or "").strip():
+                break
+        except (NoSuchElementException, WebDriverException):
+            pass
+        time.sleep(0.3)
+    else:
+        logging.error("Заголовок месяца не появился за 15 с — не могу выбрать месяц")
+        return False
+
     for _ in range(24):
         try:
             month_el = driver.find_element(*SEL_PICKER_MONTH)
             current_title = (month_el.text or "").strip().lower()
-        except (NoSuchElementException, WebDriverException):
+        except (NoSuchElementException, WebDriverException) as exc:
+            logging.error("Заголовок месяца не найден в пикере: %s", _exc_msg(exc))
             return False
         if current_title == target_title:
             return True
         try:
             next_btn = driver.find_element(*SEL_PICKER_NEXT_MONTH)
             js_click(driver, next_btn)
-        except (NoSuchElementException, WebDriverException):
+        except (NoSuchElementException, WebDriverException) as exc:
+            logging.error("Кнопка «Следующий месяц» не найдена: %s", _exc_msg(exc))
             return False
         time.sleep(0.3)
     logging.error("Не удалось дойти до месяца %s", target_title)
@@ -1207,17 +1268,20 @@ def wait_upload_finished(driver: webdriver.Chrome, timeout: int | None = None) -
     return False
 
 
-def submit_publish(driver: webdriver.Chrome) -> bool:
-    """Ждёт окончания загрузки, кликает отправку, ждёт закрытия формы.
+def submit_publish(driver: webdriver.Chrome, wait_upload: bool = True) -> bool:
+    """Ждёт готовности кнопки, кликает отправку, ждёт закрытия формы.
 
+    wait_upload=True — ждёт появления статуса «Загрузили ...» (для нового файла).
+    wait_upload=False — сразу нажимает (для черновика, видео уже обработано).
     После клика может всплыть капча — она обрабатывается в цикле ожидания.
     """
     global _CAPTCHA_BLOCKED
     if _CAPTCHA_BLOCKED:
         return False
 
-    if not wait_upload_finished(driver, timeout=_UPLOAD_TIMEOUT):
-        return False
+    if wait_upload:
+        if not wait_upload_finished(driver, timeout=_UPLOAD_TIMEOUT):
+            return False
 
     if not ensure_no_captcha(driver, _DEBUG_MODE, "перед отправкой"):
         return False
@@ -1287,6 +1351,10 @@ def submit_publish(driver: webdriver.Chrome) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Проверка успеха
+# ---------------------------------------------------------------------------
+
 def verify_upload(
     driver: webdriver.Chrome,
     slug: str,
@@ -1348,6 +1416,215 @@ def verify_upload(
         timeout, kind,
     )
     return False
+
+
+# ---------------------------------------------------------------------------
+# Карантин: публикация черновиков
+# ---------------------------------------------------------------------------
+
+def find_draft_row(driver: webdriver.Chrome, title: str | None, snippet: str | None):
+    """Ищет строку таблицы в «Черновиках» по названию (видео) или фрагменту описания (ролик)."""
+    try:
+        rows = driver.find_elements(*SEL_PUB_ROW)[:VISIBLE_CARDS_LIMIT]
+    except WebDriverException:
+        return None
+
+    for row in rows:
+        try:
+            if title:
+                try:
+                    h2 = row.find_element(*SEL_PUB_TITLE)
+                    if (h2.text or "").strip() == title.strip():
+                        return row
+                except NoSuchElementException:
+                    continue
+            elif snippet:
+                if snippet in (row.text or ""):
+                    return row
+        except (StaleElementReferenceException, WebDriverException):
+            continue
+    return None
+
+
+def _try_open_editor_by_preview(driver: webdriver.Chrome, row) -> bool:
+    """Пробует открыть редактор кликом по ссылке превью."""
+    try:
+        link = row.find_element(*SEL_PUB_PREVIEW_LINK)
+    except (NoSuchElementException, WebDriverException):
+        return False
+
+    windows_before = list(driver.window_handles)
+    try:
+        safe_click(driver, link)
+    except WebDriverException as exc:
+        logging.debug("Клик по превью не сработал: %s", _exc_msg(exc))
+        return False
+
+    time.sleep(2.0)
+    windows_after = list(driver.window_handles)
+
+    if len(windows_after) > len(windows_before):
+        new_handles = [h for h in windows_after if h not in windows_before]
+        if new_handles:
+            driver.switch_to.window(new_handles[0])
+            logging.info("Клик по превью открыл новую вкладку — переключился")
+
+    # Проверяем наличие редактора (модалка или кнопка публикации)
+    try:
+        wait_any(driver, SEL_MODAL, timeout=8)
+        logging.info("Редактор черновика открыт (модалка)")
+        return True
+    except TimeoutException:
+        pass
+    try:
+        wait_any(driver, SEL_PUBLISH_BTN, timeout=5)
+        logging.info("Редактор черновика открыт (кнопка публикации найдена)")
+        return True
+    except TimeoutException:
+        pass
+
+    logging.warning("Редактор черновика не открылся после клика по превью")
+    return False
+
+
+def _try_open_editor_by_menu(driver: webdriver.Chrome, row) -> bool:
+    """Пробует открыть редактор через меню публикации → «Редактировать»."""
+    try:
+        menu_btn = row.find_element(*SEL_PUB_MENU_BTN)
+    except (NoSuchElementException, WebDriverException):
+        logging.error("Кнопка меню публикации не найдена в строке черновика")
+        return False
+
+    safe_click(driver, menu_btn)
+    time.sleep(1.0)
+
+    # Ищем пункт «Редактировать» (или похожий) в выпавшем меню
+    edit_xpath = (
+        "//*[self::button or self::a or self::div or self::span]"
+        "[contains(normalize-space(.), 'Редактировать') "
+        "or contains(normalize-space(.), 'Продолжить редактирование')]"
+    )
+    try:
+        edit_items = driver.find_elements(By.XPATH, edit_xpath)
+        clicked = False
+        for item in edit_items:
+            if item.is_displayed():
+                safe_click(driver, item)
+                clicked = True
+                break
+        if not clicked:
+            logging.error("Пункт «Редактировать» не найден в меню")
+            return False
+    except WebDriverException as exc:
+        logging.error("Не удалось кликнуть «Редактировать»: %s", _exc_msg(exc))
+        return False
+
+    time.sleep(2.0)
+    try:
+        wait_any(driver, SEL_MODAL, timeout=8)
+        logging.info("Редактор черновика открыт через меню (модалка)")
+        return True
+    except TimeoutException:
+        pass
+    try:
+        wait_any(driver, SEL_PUBLISH_BTN, timeout=5)
+        logging.info("Редактор черновика открыт через меню (кнопка публикации найдена)")
+        return True
+    except TimeoutException:
+        pass
+
+    logging.warning("Редактор черновика не открылся после клика «Редактировать»")
+    return False
+
+
+def try_open_draft_editor(driver: webdriver.Chrome, row) -> bool:
+    """Открывает редактор черновика: по превью, затем по меню."""
+    if _try_open_editor_by_preview(driver, row):
+        return True
+    logging.info("Пробую открыть редактор через меню публикации...")
+    return _try_open_editor_by_menu(driver, row)
+
+
+def publish_draft_file(
+    driver: webdriver.Chrome,
+    slug: str,
+    file_path: Path,
+    title: str,
+    description: str | None,
+    kind: str,
+    publish_dt: datetime,
+    debug: bool,
+) -> bool:
+    """Пытается опубликовать черновик (файл из карантина) через «Черновики»."""
+    global _CAPTCHA_BLOCKED
+    _CAPTCHA_BLOCKED = False
+
+    # 1. Открыть «Черновики» и применить фильтр типа
+    open_drafts_tab(driver, slug)
+    apply_type_filter(driver, kind)
+
+    # 2. Найти карточку черновика
+    if kind == "video":
+        search_title = title
+        search_snippet = None
+    else:
+        search_title = None
+        search_snippet = (description or title or "").strip()[:40]
+
+    logging.info(
+        "Ищу черновик в «Черновиках»: title=%r, snippet=%r",
+        search_title, search_snippet,
+    )
+
+    row = None
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        row = find_draft_row(driver, search_title, search_snippet)
+        if row is not None:
+            break
+        time.sleep(1.0)
+
+    if row is None:
+        logging.error("Черновик не найден в «Черновиках» (тип %s)", kind)
+        return False
+    logging.info("Черновик найден в таблице")
+
+    # 3. Открыть редактор
+    if not try_open_draft_editor(driver, row):
+        logging.error("Не удалось открыть редактор черновика")
+        return False
+
+    if not ensure_no_captcha(driver, debug, "после открытия редактора черновика"):
+        return False
+
+    # 4. Заполнить дату/время
+    if not fill_schedule(driver, publish_dt):
+        logging.error("Не удалось выбрать дату/время для черновика")
+        return False
+    if not wait_date_applied(driver):
+        logging.error("Дата/время для черновика не подтвердились в форме")
+        return False
+
+    if not ensure_no_captcha(driver, debug, "после выбора даты для черновика"):
+        return False
+
+    # 5. Отправить (без ожидания загрузки — видео уже обработано)
+    submit_ok = submit_publish(driver, wait_upload=False)
+    if _CAPTCHA_BLOCKED:
+        logging.error("Капча не пройдена при публикации черновика")
+        return False
+    if not submit_ok:
+        logging.warning("submit_publish не подтвердил отправку черновика")
+
+    # 6. Проверить, что карточка появилась в «Ожидают публикации»
+    if not verify_upload(
+        driver, slug, search_title, search_snippet, kind,
+        timeout=_UPLOAD_TIMEOUT if submit_ok else 90,
+    ):
+        logging.error("Проверка публикации черновика не прошла (карточка не в «Ожидают публикации»)")
+        return False
+
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1461,7 +1738,7 @@ def do_login(config: configparser.ConfigParser) -> int:
 # ---------------------------------------------------------------------------
 
 def run(config: configparser.ConfigParser, debug: bool) -> int:
-    """Выполняет один цикл загрузки. Возвращает код выхода."""
+    """Выполняет один цикл: карантин → новый файл. Возвращает код выхода."""
     global _WAIT_TIMEOUT, _UPLOAD_TIMEOUT, _DEBUG_MODE, _CAPTCHA_BLOCKED
 
     _DEBUG_MODE = debug
@@ -1522,39 +1799,10 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
             schedule_screens = DEFAULT_SCHEDULE_SCREENS
     logging.info("Экранов «Ожидают публикации» для чтения: %d", schedule_screens)
 
-    video = find_oldest_video(source_dir, extensions)
-    if video is None:
-        logging.info("В папке %s нет подходящих видеофайлов — выходим (код 2).", source_dir)
-        return EXIT_NO_FILES
-    logging.info("Выбран файл: %s", video.name)
-
-    info = probe_video(video, ffprobe_path)
-    if not info:
-        logging.error("Не удалось получить параметры видео, файл остаётся на месте.")
-        return EXIT_ERROR
-    kind_ffprobe = detect_type(info)
-    logging.info(
-        "Параметры: %dx%d, %.1f с → тип (по ffprobe) %s",
-        info["width"], info["height"], info["duration"], kind_ffprobe,
-    )
-
-    title_raw = video.stem.strip()
-    if not title_raw:
-        logging.error("Имя файла не даёт названия: %s", video)
-        return EXIT_ERROR
-    if len(title_raw) > MAX_TITLE_LENGTH:
-        title = truncate_title(title_raw, MAX_TITLE_LENGTH)
-        logging.warning(
-            "Название (%d символов) обрезано до %d (лимит Дзена): %r",
-            len(title_raw), MAX_TITLE_LENGTH, title,
-        )
-    else:
-        title = title_raw
-
-    our_description = read_description(video)
-
     driver = build_driver(config, debug)
     auth_ok = False
+    published_from_quarantine = 0
+
     try:
         studio_status = open_studio(driver, channel_slug)
         if studio_status == "need_auth":
@@ -1569,16 +1817,94 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
             return EXIT_ERROR
         auth_ok = True
 
-        open_pending_tab(driver, channel_slug)
-        apply_type_filter(driver, kind_ffprobe)
-        occupied_slots = read_occupied_slots(driver, screens=schedule_screens)
+        # --- Шаг 1. Обработка карантина: публикация черновиков ---
+        while True:
+            failed_file = find_oldest_video(failed_dir, extensions)
+            if failed_file is None:
+                break
+            logging.info("В карантине есть файл: %s — попытаюсь опубликовать черновик.", failed_file.name)
 
-        now_msk = datetime.now(MOSCOW_TZ)
-        free_day, free_hour = find_free_slot(occupied_slots, publish_hours, now_msk)
-        publish_dt = datetime(
-            free_day.year, free_day.month, free_day.day,
-            free_hour, 0, tzinfo=MOSCOW_TZ,
+            info_q = probe_video(failed_file, ffprobe_path)
+            if not info_q:
+                logging.error(
+                    "Не удалось получить параметры файла из карантина: %s",
+                    failed_file.name,
+                )
+                break
+            kind_q = detect_type(info_q)
+            title_q = truncate_title(failed_file.stem.strip(), MAX_TITLE_LENGTH)
+            desc_q = read_description(failed_file)
+            logging.info(
+                "Файл из карантина: %dx%d, %.1f с → тип %s",
+                info_q["width"], info_q["height"], info_q["duration"], kind_q,
+            )
+
+            try:
+                publish_dt_q = choose_slot(driver, channel_slug, kind_q, schedule_screens, publish_hours)
+                logging.info(
+                    "Для черновика выбран слот: %s МСК",
+                    publish_dt_q.strftime("%d.%m.%Y %H:%M"),
+                )
+            except RuntimeError as exc:
+                logging.error("Не удалось подобрать слот для черновика: %s", exc)
+                break
+
+            if publish_draft_file(
+                driver, channel_slug, failed_file, title_q, desc_q,
+                kind_q, publish_dt_q, debug,
+            ):
+                move_video_and_description(failed_file, archive_dir)
+                published_from_quarantine += 1
+                logging.info(
+                    "Черновик опубликован, файл перенесён в архив: %s",
+                    failed_file.name,
+                )
+            else:
+                logging.warning(
+                    "Не удалось опубликовать черновик %s — файл остаётся в карантине.",
+                    failed_file.name,
+                )
+                break
+
+        # --- Шаг 2. Обычная загрузка нового файла ---
+        video = find_oldest_video(source_dir, extensions)
+        if video is None:
+            if published_from_quarantine:
+                logging.info(
+                    "В source_dir нет файлов, но из карантина опубликовано: %d — выходим (код 0).",
+                    published_from_quarantine,
+                )
+                return EXIT_SUCCESS
+            logging.info("В папке %s нет подходящих видеофайлов — выходим (код 2).", source_dir)
+            return EXIT_NO_FILES
+        logging.info("Выбран файл: %s", video.name)
+
+        info = probe_video(video, ffprobe_path)
+        if not info:
+            logging.error("Не удалось получить параметры видео, файл остаётся на месте.")
+            return EXIT_ERROR
+        kind_ffprobe = detect_type(info)
+        logging.info(
+            "Параметры: %dx%d, %.1f с → тип (по ffprobe) %s",
+            info["width"], info["height"], info["duration"], kind_ffprobe,
         )
+
+        title_raw = video.stem.strip()
+        if not title_raw:
+            logging.error("Имя файла не даёт названия: %s", video)
+            return EXIT_ERROR
+        if len(title_raw) > MAX_TITLE_LENGTH:
+            title = truncate_title(title_raw, MAX_TITLE_LENGTH)
+            logging.warning(
+                "Название (%d символов) обрезано до %d (лимит Дзена): %r",
+                len(title_raw), MAX_TITLE_LENGTH, title,
+            )
+        else:
+            title = title_raw
+
+        our_description = read_description(video)
+
+        publish_dt = choose_slot(driver, channel_slug, kind_ffprobe, schedule_screens, publish_hours)
         logging.info("Выбран слот публикации: %s МСК", publish_dt.strftime("%d.%m.%Y %H:%M"))
 
         click_add_and_upload_video(driver)
@@ -1621,7 +1947,7 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
         if not ensure_no_captcha(driver, debug, "после выбора даты"):
             return EXIT_CAPTCHA
 
-        submit_ok = submit_publish(driver)
+        submit_ok = submit_publish(driver, wait_upload=True)
         if _CAPTCHA_BLOCKED:
             logging.error(
                 "Капча не пройдена автоматически — требуется ручное прохождение "
@@ -1652,6 +1978,11 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
             "Итог: загружено одно видео — %s, тип %s, слот %s МСК.",
             video.name, kind_form, publish_dt.strftime("%d.%m.%Y %H:%M"),
         )
+        if published_from_quarantine:
+            logging.info(
+                "Также из карантина опубликовано: %d",
+                published_from_quarantine,
+            )
         return EXIT_SUCCESS
 
     except WebDriverException as exc:
@@ -1661,10 +1992,6 @@ def run(config: configparser.ConfigParser, debug: bool) -> int:
                 "Ошибка произошла до подтверждения авторизации — файл остаётся на месте."
             )
             return EXIT_NEED_AUTH
-        try:
-            move_video_and_description(video, failed_dir)
-        except OSError as move_exc:
-            logging.error("Не удалось перенести в карантин: %s", move_exc)
         return EXIT_ERROR
     finally:
         try:
@@ -1697,7 +2024,7 @@ def main() -> int:
             logging.FileHandler(log_path, mode="a", encoding="utf-8"),
         ],
     )
-    logging.info("=== Запуск dzen-uploader (v1.6) ===")
+    logging.info("=== Запуск dzen-uploader (v1.7) ===")
     logging.info("Конфиг: %s", config_path)
 
     if not config_path.is_file():
