@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-# Версия: v1.0
+# Версия: v1.2
 """
 Проверка окружения перед запуском dzen-uploader.py.
 
 Проверяет:
   - доступность ffprobe;
-  - наличие браузера;
-  - доступность драйвера (в папке скрипта, по пути из конфига или через
-    Selenium Manager);
+  - наличие браузера и его версию (с учётом обёрток/симлинков);
+  - доступность драйвера и его версию;
+  - совпадение мажорных версий браузера и драйвера;
   - наличие каталогов source_dir / archive_dir / failed_dir.
 
 Запуск:
@@ -17,13 +17,16 @@
 import argparse
 import configparser
 import os
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DRIVER_NAMES = ("chromedriver", "yandexdriver")
 DEFAULT_BROWSER_BINARY = "/usr/bin/chromium"
+VER_RE = re.compile(r"\d+\.\d+\.\d+\.\d+")
 
 
 def resolve_path(raw: str) -> Path:
@@ -32,6 +35,70 @@ def resolve_path(raw: str) -> Path:
     if not p.is_absolute():
         p = SCRIPT_DIR / p
     return p
+
+
+def get_cmd_version(cmd: list[str]) -> str:
+    """Возвращает строку с версией из вывода команды.
+
+    Обёртки (например, /usr/bin/chromium в Astra) могут печатать несколько
+    строк: сначала путь, потом строку версии. Берём последнюю строку с X.Y.Z.W.
+    """
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        out = (res.stdout or "").strip().splitlines()
+        for line in reversed(out):
+            if VER_RE.search(line):
+                return line.strip()
+        return out[-1].strip() if out else ""
+    except Exception:
+        return ""
+
+
+def major_version(ver: str) -> str:
+    """Возвращает мажорную версию из строки вида '143.0.7499.146'."""
+    m = re.search(r"(\d+)\.", ver or "")
+    return m.group(1) if m else ""
+
+
+def resolve_browser_binary(browser_bin: str) -> str:
+    """Если browser_bin — симлинк/скрипт-обёртка, находит реальный бинарник Chromium."""
+    if not browser_bin or not os.path.exists(browser_bin):
+        return browser_bin
+
+    real = os.path.realpath(browser_bin)
+    if real != browser_bin and os.path.isfile(real) and os.access(real, os.X_OK):
+        print(f"[INFO] {browser_bin} — симлинк; реальный бинарник: {real}")
+        return real
+
+    try:
+        with open(browser_bin, "rb") as f:
+            head = f.read(2)
+    except OSError:
+        return browser_bin
+
+    if head == b"#!":
+        try:
+            with open(browser_bin, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read(4096)
+            candidates = re.findall(r"(/[^\"'\s]+)", content)
+            for cand in candidates:
+                if "chrom" in cand.lower() and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    print(f"[INFO] {browser_bin} — скрипт-обёртка; реальный бинарник: {cand}")
+                    return cand
+            for cand in candidates:
+                if cand in ("/bin/sh", "/bin/bash", "/usr/bin/env"):
+                    continue
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    print(f"[INFO] {browser_bin} — скрипт-обёртка; реальный бинарник: {cand}")
+                    return cand
+        except OSError:
+            pass
+        print(
+            f"[WARN] {browser_bin} — скрипт-обёртка; не удалось найти реальный бинарник. "
+            "ChromeDriver может не распарсить --version. Укажите реальный бинарник "
+            "Chromium-Gost в config.ini (browser_binary)."
+        )
+    return browser_bin
 
 
 def check_ffprobe(ffprobe_path: str | None) -> bool:
@@ -45,13 +112,15 @@ def check_ffprobe(ffprobe_path: str | None) -> bool:
     return False
 
 
-def check_browser(binary: str) -> bool:
-    """Проверяет наличие исполняемого файла браузера."""
-    if os.path.isfile(binary) and os.access(binary, os.X_OK):
-        print(f"[OK] Браузер: {binary}")
-        return True
+def check_browser(binary: str) -> tuple[bool, str]:
+    """Проверяет наличие исполняемого файла браузера и возвращает версию."""
+    resolved = resolve_browser_binary(binary)
+    if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+        ver = get_cmd_version([resolved, "--version"])
+        print(f"[OK] Браузер: {resolved} ({ver or 'версия не определена'})")
+        return True, ver
     print(f"[FAIL] Браузер не найден или не исполняемый: {binary}")
-    return False
+    return False, ""
 
 
 def resolve_driver(config: configparser.ConfigParser) -> str | None:
@@ -68,6 +137,16 @@ def resolve_driver(config: configparser.ConfigParser) -> str | None:
         if found:
             return found
     return None
+
+
+def check_driver(driver_path: str | None) -> tuple[bool, str]:
+    """Проверяет драйвер и возвращает версию."""
+    if not driver_path:
+        print("[WARN] Драйвер не найден локально — будет использован Selenium Manager.")
+        return False, ""
+    ver = get_cmd_version([driver_path, "--version"])
+    print(f"[OK] Драйвер: {driver_path} ({ver or 'версия не определена'})")
+    return True, ver
 
 
 def check_directories(source_dir: Path, archive_dir: Path, failed_dir: Path) -> bool:
@@ -107,13 +186,32 @@ def main() -> int:
 
     ok = True
     ok &= check_ffprobe(config.get("upload", "ffprobe_path", fallback="").strip() or None)
-    ok &= check_browser(config.get("browser", "browser_binary", fallback=DEFAULT_BROWSER_BINARY).strip())
 
-    driver = resolve_driver(config)
-    if driver:
-        print(f"[OK] Драйвер: {driver}")
+    browser_bin = config.get(
+        "browser", "browser_binary", fallback=DEFAULT_BROWSER_BINARY
+    ).strip()
+    browser_ok, browser_ver = check_browser(browser_bin)
+    ok &= browser_ok
+
+    driver_path = resolve_driver(config)
+    driver_ok, driver_ver = check_driver(driver_path)
+
+    if browser_ver and driver_ver:
+        bm = major_version(browser_ver)
+        dm = major_version(driver_ver)
+        if bm and dm:
+            if bm == dm:
+                print(f"[OK] Мажорные версии совпадают: браузер {bm}, драйвер {dm}")
+            else:
+                print(
+                    f"[FAIL] Мажорные версии НЕ совпадают: браузер {bm}, драйвер {dm}. "
+                    "Нужен ChromeDriver той же мажорной версии."
+                )
+                ok = False
+        else:
+            print("[WARN] Не удалось определить мажорные версии — проверьте вручную.")
     else:
-        print("[WARN] Драйвер не найден локально — будет использован Selenium Manager.")
+        print("[WARN] Версия браузера или драйвера не определена — проверьте вручную.")
 
     source_dir = resolve_path(config.get("upload", "source_dir", fallback="").strip() or ".")
     archive_dir = resolve_path(config.get("upload", "archive_dir", fallback="").strip() or ".")
